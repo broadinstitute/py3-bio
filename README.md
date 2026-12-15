@@ -32,11 +32,24 @@ When a scan of `latest` fails on `main`, `docker-build.yml` hands off to `cve-au
    and lists the findings it expects to clear. **Nothing is republished until you merge
    it.**
 2. **Findings a refetch would not clear** (waiting on Debian or PyPI, capped by another
-   package's requirement, or a vendored copy) go to Claude (Sonnet 5.5 on Vertex AI). Claude
-   files one `cve`-labeled issue per new CVE, then decides whether *every* open `cve` issue
-   can be closed by one PR that only edits `requirements.txt` and/or `.trivyignore.yaml`. If
-   it can, it opens that PR. If not, it uploads a `cve-fix-decision-log` artifact explaining
-   why. A maintainer comment on a `cve` issue steers the next run.
+   package's requirement, or a vendored copy) go to Claude (Sonnet 5.5 on Vertex AI), which
+   files one `cve`-labeled issue per new CVE.
+3. **Every open `cve` issue is re-checked on each red scan**, without an LLM. An issue whose
+   fix is not published yet gets a `waiting-upstream` label and one comment; the label comes
+   off when that changes. If any issue can be fixed by editing `requirements.txt` or
+   `.trivyignore.yaml`, a second Claude run proposes one PR that fixes as many as it can. The
+   PR body lists what it closes, what it fixes only in part ("Still open after this"), and
+   what it left alone and why ("Not assessed"). If nothing can be fixed, it uploads a
+   `cve-fix-decision-log` artifact instead. A maintainer comment on a `cve` issue steers the
+   next run.
+
+The Claude runs have read-only tokens. Separate jobs file the issues and open the PR, and
+the PR job re-checks the proposal first: the patch may only change the text of
+`requirements.txt` and `.trivyignore.yaml`, and the body may only close an issue (as a
+`Closes #N` line) when every finding of that issue is one those edits can address. An issue
+with anything left over stays open, because a closed issue is never triaged again. A newer
+Claude PR that closes everything an older one covers gets the older one labeled
+`superseded`. No job closes an issue or a PR; that is always yours.
 
 A red scan of `latest` also opens a `scan-red` issue listing the findings, with a link to
 the epoch PR. The next clean scan of `latest` — normally the build that runs when that PR
@@ -65,8 +78,10 @@ To test without waiting for a real failure, dispatch *CVE Auto-fix* directly:
 
 - `force_epoch_pr` opens an epoch PR even when the scan is clean. To test from a feature
   branch, dispatch with that branch as the ref and set `pr_base` to the same branch.
-- `test_cve_id` runs Claude triage on one CVE; add `dry_run` (no issues filed) or
-  `skip_fix_pr`.
+- `test_cve_id` runs Claude triage on one CVE; add `dry_run` to file no issue. A test run
+  never reaches the fix-PR jobs.
+- `force_fix_pr` runs the fix-PR agent against the open `cve` issues even when none is
+  classified as fixable.
 
 ### Do not "fix" a CVE by editing the Dockerfile apt line
 
