@@ -1,6 +1,7 @@
 # py3-bio
 [![Build and Push Docker Image](https://github.com/broadinstitute/py3-bio/actions/workflows/docker-build.yml/badge.svg)](https://github.com/broadinstitute/py3-bio/actions/workflows/docker-build.yml)
 [![Quay.io](https://img.shields.io/badge/quay.io-py3--bio-blue)](https://quay.io/repository/broadinstitute/py3-bio?tab=tags&tag=latest)
+[![Docker Hub](https://img.shields.io/badge/docker.io-py3--bio-blue)](https://hub.docker.com/r/broadinstitute/py3-bio/tags)
 
 This builds a docker container with just Python3 and commonly used bioinformatic Python packages, including biopython, pysam, dash/pandas/numpy/scipy, etc (see requirements.txt for full list).
 
@@ -81,3 +82,22 @@ trivy image --ignore-policy .trivy-ignore-policy.rego --ignorefile .trivyignore.
 
 `latest` tracks `main` and is republished on every merge and every `force_rebuild`. The
 `0.1.x` tags are immutable — pin those if you need reproducibility.
+
+### Docker Hub copy
+
+Quay is the primary registry. The `deploy-to-dockerhub` job also copies the `0.1.x`
+release tags and `latest` (no branch tags) to `docker.io/broadinstitute/py3-bio`. Terra
+rewrites Docker Hub references to `mirror.gcr.io`, which VMs without an external IP can
+reach, so tasks using the Docker Hub image can run with `noAddress: true`. For each release
+tag, the job then pulls the image through `mirror.gcr.io` to warm Google's cache; that step
+only warns on failure.
+
+The Docker Hub tags are **OCI image indexes** wrapping the same Docker v2 amd64/arm64
+manifests, not the Docker manifest lists on Quay. Through `mirror.gcr.io`, Cromwell can only
+resolve an OCI index's digest, and without a digest it turns call caching off
+([viral-ngs#1163](https://github.com/broadinstitute/viral-ngs/issues/1163)). So the digests
+differ between Quay and Docker Hub, but the per-platform images are identical.
+
+The job runs only when the repo variable `DOCKERHUB_IMAGE` is set (here,
+`broadinstitute/py3-bio`), with the secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`.
+Repos copied from this template skip it until they set the variable.
