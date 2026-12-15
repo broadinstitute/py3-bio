@@ -14,7 +14,7 @@ WORKDIR /
 # Bump it (to the current UTC time) to refetch all apt and pip packages. That is the
 # fix for a CVE whose fix is published but is not reaching the image through a cached
 # layer. cve-autofix.yml opens that PR when a scan of `latest` goes red; see README.md.
-ARG REBUILD_EPOCH=2026-12-15T19:58:00Z
+ARG REBUILD_EPOCH=2026-12-15T20:00:03Z
 
 # `apt-get upgrade` upgrades every installed package. Do not list package names after
 # it: they change nothing about what is upgraded.
