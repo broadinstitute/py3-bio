@@ -9,59 +9,76 @@ This builds a docker container with just Python3 and commonly used bioinformatic
 
 A daily scheduled workflow (09:00 UTC) runs Trivy against the **published**
 `quay.io/broadinstitute/py3-bio:latest`. It does not rebuild first. So a red scan almost
-always means Debian shipped a security update and the published image has drifted behind
-it — not that anything in this repo is wrong.
+always means Debian or PyPI shipped a security update and the published image has drifted
+behind it — not that anything in this repo is wrong.
 
-**To fix it:** Actions → *Build and Push Docker Image* → *Run workflow* → select branch
-**`main`** → check `force_rebuild` → *Run workflow*. That rebuilds with `--no-cache`, pushes
-a fresh `latest`, and rescans it.
+**To fix it:** merge a PR that sets `ARG REBUILD_EPOCH` in the `Dockerfile` to the current
+UTC time. Docker caches a `RUN` layer by its command string, not by what the command
+downloads, so the cached apt and pip layers keep serving old packages. Changing the ARG
+changes the cache key of the apt layer and every layer after it, so the PR's build runs
+`apt-get upgrade` and `pip install` against the current archives. The PR's `build` and
+`scan` checks show whether that cleared the finding before anything is republished, and
+the commit records when the refetch happened.
 
-> Dispatch only from `main`. On any other branch nothing is pushed, but the scan job still
-> runs and fails when it tries to pull the tag.
+Normally you do not write that PR yourself.
 
 ### Automated response (`cve-autofix.yml`)
 
 When a scan of `latest` fails on `main`, `docker-build.yml` hands off to `cve-autofix.yml`:
 
-1. **Scheduled or push scan fails:** it dispatches the `force_rebuild` described above,
-   without a human. That alone clears most findings.
-2. **The scan is still red after that rebuild:** it hands the findings to Claude
-   (Sonnet 5.5 on Vertex AI). Claude files one `cve`-labeled issue per new CVE, then decides
-   whether *every* open `cve` issue can be closed by one PR that only edits
-   `requirements.txt` and/or `.trivyignore.yaml`. If it can, it opens that PR (labeled
-   `cve-fix`). If not, it uploads a `cve-fix-decision-log` artifact explaining why. A
-   maintainer comment on a `cve` issue steers the next run.
+1. **`epoch-pr` job, no LLM.** It asks, inside the published image, whether the fixed
+   version of each finding is already in the apt index or on PyPI. If any is, it opens a PR
+   (labeled `cve-fix`, on a `cve-fix-*` branch) that changes only the `REBUILD_EPOCH` value
+   and lists the findings it expects to clear. **Nothing is republished until you merge
+   it.**
+2. **Findings a refetch would not clear** (waiting on Debian or PyPI, capped by another
+   package's requirement, or a vendored copy) go to Claude (Sonnet 5.5 on Vertex AI). Claude
+   files one `cve`-labeled issue per new CVE, then decides whether *every* open `cve` issue
+   can be closed by one PR that only edits `requirements.txt` and/or `.trivyignore.yaml`. If
+   it can, it opens that PR. If not, it uploads a `cve-fix-decision-log` artifact explaining
+   why. A maintainer comment on a `cve` issue steers the next run.
 
-A red scan of `latest` also opens a `scan-red` issue listing the findings. GitHub emails
-a run's result only to whoever triggered it, and step 1's rebuild is triggered by
-`github-actions[bot]`, so without the issue a rebuild's outcome reaches nobody. The next
-clean scan of `latest`, whatever triggered it, closes the issue with a comment. If a
-rebuild doesn't clear the scan, the issue gets one comment saying so and stays open.
+A red scan of `latest` also opens a `scan-red` issue listing the findings, with a link to
+the epoch PR. The next clean scan of `latest` — normally the build that runs when that PR
+is merged — closes the issue with a comment.
 
-Step 2 needs credentials. Any part whose credentials are missing logs a warning and skips: triage needs the GCP variables, and the fix PR also needs the App. The credentials are:
+Only one epoch PR is kept in play:
 
-- secrets `AUTOFIX_APP_ID` and `AUTOFIX_APP_PRIVATE_KEY`, for a GitHub App installed on this
-  repo with Contents, Pull requests and Issues read/write. App-authored pushes trigger the
-  required `build`/`scan` checks; `GITHUB_TOKEN` pushes would not.
-- repo variables `GCP_WIP_PROVIDER`, `GCP_SA_EMAIL` and `GCP_PROJECT_ID`, for a service
-  account with Vertex AI access through Workload Identity Federation.
+- While one is open with passing or pending checks, no other is opened. Merging it rebuilds
+  on `main` without any cached layer, so it picks up everything published up to the merge.
+- If its checks **failed**, re-running them does not help: the branch rebuilds from its own
+  layer cache and fetches nothing new. When a later scan finds something more that a
+  refetch would clear, a new PR is opened and the old one is labeled `superseded`. Nothing
+  is closed automatically.
+- The `scan` check fails on *any* fixable HIGH/CRITICAL finding, so an epoch PR stays red
+  while some other finding is still waiting on Debian or PyPI. The PR body lists those
+  under "Not cleared by this PR".
 
-To test step 2 without waiting for a real failure, dispatch *CVE Auto-fix* directly with
-`test_cve_id` set, plus `dry_run` (no issues filed) or `skip_fix_pr`.
+Credentials: the PRs need secrets `AUTOFIX_APP_ID` and `AUTOFIX_APP_PRIVATE_KEY`, for a
+GitHub App installed on this repo with Contents, Pull requests and Issues read/write.
+App-authored pushes trigger the required `build`/`scan` checks; `GITHUB_TOKEN` pushes would
+not. Claude triage needs repo variables `GCP_WIP_PROVIDER`, `GCP_SA_EMAIL` and
+`GCP_PROJECT_ID`, for a service account with Vertex AI access through Workload Identity
+Federation. Any part whose credentials are missing logs a warning and skips.
+
+To test without waiting for a real failure, dispatch *CVE Auto-fix* directly:
+
+- `force_epoch_pr` opens an epoch PR even when the scan is clean. To test from a feature
+  branch, dispatch with that branch as the ref and set `pr_base` to the same branch.
+- `test_cve_id` runs Claude triage on one CVE; add `dry_run` (no issues filed) or
+  `skip_fix_pr`.
 
 ### Do not "fix" a CVE by editing the Dockerfile apt line
 
-`apt-get upgrade -y` already upgrades *every* installed package. The package names listed on
-that line are documentation — adding one does not cause it to be upgraded. Earlier
-"Upgrade X to patch CVE-Y" commits appeared to work only because editing the line changed the
-`RUN` string and invalidated the cached apt layer, which forced apt to re-resolve against a
-fresh index. Use `force_rebuild` instead; it does the same thing honestly and leaves no
-misleading diff.
+`apt-get upgrade -y` already upgrades *every* installed package. Package names listed
+after it do nothing. Earlier "Upgrade X to patch CVE-Y" commits appeared to work only
+because editing the line changed the `RUN` string and invalidated the cached apt layer.
+`REBUILD_EPOCH` does the same thing honestly and leaves no misleading diff.
 
-### Triaging a finding that a rebuild does not clear
+### Triaging a finding that a refetch does not clear
 
 `ignore-unfixed: true` is set, so anything reported already has a fix available upstream. If a
-rebuild does not clear it, the finding is either genuinely applicable or genuinely
+refetch does not clear it, the finding is either genuinely applicable or genuinely
 inapplicable — decide which, then:
 
 | Situation | Where it goes |
@@ -80,8 +97,9 @@ trivy image --ignore-policy .trivy-ignore-policy.rego --ignorefile .trivyignore.
 
 ### Image tags
 
-`latest` tracks `main` and is republished on every merge and every `force_rebuild`. The
-`0.1.x` tags are immutable — pin those if you need reproducibility.
+`latest` tracks `main` and is republished only when `main` changes, so every published
+`latest` corresponds to a commit. The `0.1.x` tags are immutable — pin those if you need
+reproducibility.
 
 ### Docker Hub copy
 
