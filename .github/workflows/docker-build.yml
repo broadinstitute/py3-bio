@@ -363,6 +363,188 @@ jobs:
           fi
           gh issue comment "$n" --repo "$GITHUB_REPOSITORY" --body-file scan-red-body.md
 
+  # Copy release tags and `latest` to Docker Hub, so Terra tasks can pull them through
+  # mirror.gcr.io with no external IP (#44). Terra rewrites Docker Hub references to
+  # mirror.gcr.io, which VMs reach through Private Google Access; Quay and GHCR images
+  # aren't rewritten. Runs only when the repo variable DOCKERHUB_IMAGE is set (e.g.
+  # broadinstitute/py3-bio), so copies of this template without it skip the job. Needs
+  # secrets DOCKERHUB_USERNAME / DOCKERHUB_TOKEN. No branch tags go to Docker Hub, so
+  # `cleanup` needs no Docker Hub path. Same design as viral-ngs's deploy-to-dockerhub
+  # (broadinstitute/viral-ngs#1162, #1164).
+  deploy-to-dockerhub:
+    needs: build
+    if: |
+      needs.build.result == 'success' && vars.DOCKERHUB_IMAGE != '' &&
+      ((github.event_name == 'push' && github.ref_type == 'tag') ||
+       ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DOCKERHUB_REPO: docker.io/${{ vars.DOCKERHUB_IMAGE }}
+    steps:
+      - name: Check Docker Hub credentials
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "::error::DOCKERHUB_IMAGE is set but secrets DOCKERHUB_USERNAME / DOCKERHUB_TOKEN are missing"
+            exit 1
+          fi
+
+      - name: Install crane
+        # v0.7
+        uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b
+        with:
+          # go-containerregistry release; the action's default is latest-release
+          version: v0.22.1
+
+      - name: Login to custom registry
+        if: env.USE_CUSTOM_REGISTRY == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Login to GHCR
+        if: env.USE_CUSTOM_REGISTRY != 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Determine tag to copy
+        id: tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = tag ]; then
+            # Release tags only (X.Y.Z...); other git tags stay off Docker Hub.
+            if [[ "$REF_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+              TAG="$REF_NAME"
+            else
+              echo "::notice::$REF_NAME is not a version tag; nothing to publish to Docker Hub"
+              TAG=""
+            fi
+          elif [ "$REF" = refs/heads/main ]; then
+            TAG=latest
+          else
+            echo "::error::deploy-to-dockerhub should only run for tags and main"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Will copy: ${TAG:-nothing}"
+
+      # Docker Hub gets an OCI image index, not the Docker manifest list that the build
+      # pushes to $REGISTRY. Through mirror.gcr.io, Cromwell can only resolve an OCI
+      # index's digest, and without a digest it turns call caching off
+      # (broadinstitute/viral-ngs#1163). crane copy puts the per-platform Docker v2
+      # manifests and their blobs into the Docker Hub repo. crane index append then wraps
+      # those same manifests, unchanged, in an OCI index (its default; --docker-empty-base
+      # would make a manifest list). This exact shape got call-cache hits on Terra.
+      - name: Copy image to Docker Hub as an OCI index
+        if: steps.tag.outputs.tag != ''
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SRC="${REGISTRY}/${IMAGE_NAME}:${TAG}"
+          DEST="${DOCKERHUB_REPO}:${TAG}"
+
+          echo "Copying $SRC -> $DEST"
+          crane copy "$SRC" "$DEST"
+
+          # Per-platform children, skipping any attestation entries
+          CHILDREN=$(crane manifest "$SRC" | jq -r '.manifests[] | select(.platform.os != "unknown") | .digest')
+          if [[ $(echo "$CHILDREN" | wc -w) -lt 2 ]]; then
+            echo "::error::$SRC should list amd64 and arm64 manifests; got: $CHILDREN"
+            exit 1
+          fi
+          APPEND_ARGS=()
+          for D in $CHILDREN; do APPEND_ARGS+=(-m "${DOCKERHUB_REPO}@${D}"); done
+          echo "Re-tagging $DEST as an OCI index of: ${CHILDREN//$'\n'/ }"
+          crane index append "${APPEND_ARGS[@]}" -t "$DEST"
+
+          # Read the tag back: OCI index listing both platforms
+          MANIFEST=$(crane manifest "$DEST")
+          TYPE=$(echo "$MANIFEST" | jq -r .mediaType)
+          PLATFORMS=$(echo "$MANIFEST" | jq -r '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort | join(",")')
+          echo "$DEST: $TYPE $(crane digest "$DEST") [$PLATFORMS]"
+          if [[ "$TYPE" != "application/vnd.oci.image.index.v1+json" \
+                || "$PLATFORMS" != *linux/amd64* || "$PLATFORMS" != *linux/arm64* ]]; then
+            echo "::error::$DEST is not an OCI index of linux/amd64 + linux/arm64"
+            exit 1
+          fi
+
+      # Pull the new release tag (amd64, every layer) through mirror.gcr.io so Google's
+      # Docker Hub cache holds it before the first Terra task asks for it. Pulling only
+      # the manifest would not warm the layers. On a cache miss the mirror fetches from
+      # Docker Hub under a shared Google-side quota, so 429 / quota / MANIFEST_UNKNOWN
+      # errors are retried with backoff. This never fails the job: it warns instead.
+      - name: Warm mirror.gcr.io cache
+        if: github.ref_type == 'tag' && steps.tag.outputs.tag != ''
+        continue-on-error: true
+        timeout-minutes: 60
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          MIRROR_REPO="mirror.gcr.io/${DOCKERHUB_REPO#docker.io/}"
+          WARM_TAR="$RUNNER_TEMP/warm.tar"
+
+          # retry <description> <command...>: up to 8 attempts, backoff 30s doubling to 5 min
+          retry() {
+            local what="$1"; shift
+            local delay=30 attempt
+            for ((attempt = 1; attempt <= 8; attempt++)); do
+              echo "$what (attempt $attempt/8)"
+              if "$@"; then
+                return 0
+              fi
+              if (( attempt == 8 )); then
+                echo "::warning title=mirror.gcr.io warm-up::$what failed after 8 attempts; the first Terra pull may be slow or hit upstream quota"
+                return 0
+              fi
+              echo "Failed; retrying in ${delay}s"
+              sleep "$delay"
+              delay=$(( delay * 2 > 300 ? 300 : delay * 2 ))
+            done
+          }
+
+          pull_and_discard() {
+            local rc=0
+            crane pull --platform linux/amd64 "$1" "$WARM_TAR" || rc=$?
+            rm -f "$WARM_TAR"
+            return $rc
+          }
+
+          retry "Pulling ${MIRROR_REPO}:${TAG}" pull_and_discard "${MIRROR_REPO}:${TAG}"
+
+          # Cromwell's digest lookup (broadinstitute/viral-ngs#1163): mirror.gcr.io must
+          # answer its OCI fallback request with an OCI index. A 404 here means Terra
+          # will run with call caching off.
+          ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json"
+          URL="https://${MIRROR_REPO%%/*}/v2/${MIRROR_REPO#*/}/manifests/${TAG}"
+          check_mirror() {
+            local ctype
+            ctype=$(curl -sS -f -o /dev/null -w '%{content_type}' -H "Accept: $ACCEPT" "$URL") || return 1
+            echo "  ${TAG}: ${ctype}"
+            [[ "$ctype" == application/vnd.oci.image.index.v1+json* ]]
+          }
+          retry "Checking ${MIRROR_REPO}:${TAG} serves an OCI index to Cromwell's request" check_mirror
+
   # Delete image tag when branch is deleted
   cleanup:
     if: github.event_name == 'delete' && github.event.ref_type == 'branch'
