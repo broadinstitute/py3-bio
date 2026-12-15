@@ -1,0 +1,29 @@
+name: Test workflow scripts
+
+on:
+  push:
+    paths:
+      - '.github/scripts/**'
+      - 'Dockerfile'
+      - '.github/workflows/test-workflow-scripts.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/scripts/**'
+      - 'Dockerfile'
+      - '.github/workflows/test-workflow-scripts.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # Standard library only. Dockerfile is in `paths` because one test checks that
+      # its ARG REBUILD_EPOCH line is still the shape epoch_pr.py rewrites.
+      - name: Run unit tests
+        run: python3 -m unittest discover -s .github/scripts -v

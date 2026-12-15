@@ -6,3 +6,6 @@
 gha-creds-*.json
 trivy-results.json
 trivy-results.sarif
+
+# Python bytecode from running the workflow scripts or their tests locally.
+__pycache__/

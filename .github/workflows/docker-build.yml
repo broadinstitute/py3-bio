@@ -1,12 +1,9 @@
 name: Build and Push Docker Image
 
 on:
+  # A dispatch builds without pushing and rescans the published image. To refetch apt
+  # and pip packages, bump ARG REBUILD_EPOCH in the Dockerfile in a PR (see README).
   workflow_dispatch:
-    inputs:
-      force_rebuild:
-        description: 'Bypass GHA layer cache to absorb fresh apt patches. Run from main. See "Responding to a failed vulnerability scan" in README.'
-        type: boolean
-        default: false
   push:
     branches:
       - '**'
@@ -42,10 +39,9 @@ jobs:
     if: github.event_name != 'delete' && github.event_name != 'schedule'
     runs-on: ubuntu-latest
     env:
-      # Push on any branch/tag push, and on a manual dispatch from main (the
-      # force_rebuild path). metadata-action only emits a tag ('latest') for a
-      # dispatch when the ref is main, so other refs have nothing to push.
-      PUSH_IMAGE: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+      # Only a branch or tag push publishes. `latest` changes only when main does, so
+      # every published `latest` corresponds to a commit.
+      PUSH_IMAGE: ${{ github.event_name == 'push' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -106,7 +102,6 @@ jobs:
           outputs: type=image,push=${{ env.PUSH_IMAGE }},oci-mediatypes=false
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          no-cache: ${{ inputs.force_rebuild || false }}
 
   # Scan the pushed image for vulnerabilities
   scan:
@@ -207,33 +202,34 @@ jobs:
         with:
           sarif_file: trivy-results.sarif
 
-  # Respond to a failed scan of `latest`. A scheduled or push failure dispatches a
-  # force_rebuild (the README's manual fix); a failure that survives that rebuild is
-  # handed to the Claude triage + auto-fix PR pipeline. See cve-autofix.yml.
+  # Respond to a failed scan of `latest`. Findings whose fix is already published get
+  # a PR that bumps ARG REBUILD_EPOCH (no LLM); the rest go to the Claude triage +
+  # auto-fix PR pipeline. Nothing is republished until a PR is merged. See
+  # cve-autofix.yml. These permissions are the ceiling for that workflow's jobs; the
+  # pushes and PRs themselves use a GitHub App token.
   autofix:
     needs: scan
     if: always() && needs.scan.result == 'failure' && github.ref == 'refs/heads/main'
     permissions:
-      actions: write        # dispatch the force_rebuild run
-      contents: write       # push the auto-fix branch (via the App token)
-      pull-requests: write  # open the auto-fix PR
+      contents: read
+      pull-requests: read   # list open auto-fix PRs
+      checks: read          # and their check status
+      statuses: read
       issues: write         # file CVE triage issues
       id-token: write       # OIDC to GCP for Vertex AI
       packages: read
     uses: ./.github/workflows/cve-autofix.yml
     with:
       trigger_event: ${{ github.event_name }}
-      force_rebuild: ${{ inputs.force_rebuild || false }}
     secrets: inherit
 
-  # Track a red scan of `latest` as a `scan-red` issue, so every failure also ends in
-  # a notification. GitHub emails a run's result only to whoever triggered it, and the
-  # autofix job's force_rebuild is triggered by github-actions[bot], so on its own a
-  # rebuild that clears the scan (or fails to) notifies nobody. Opens the issue on a red
-  # scan, comments once if a force_rebuild doesn't clear it, and closes it on the next
-  # clean scan of `latest` from any trigger.
+  # Track a red scan of `latest` as a `scan-red` issue, so every failure ends in a
+  # notification that stays visible until it is dealt with. Opens the issue on a red
+  # scan, comments with the link when the `autofix` job opens a REBUILD_EPOCH PR, and
+  # closes it on the next clean scan of `latest` (normally the push build after that PR
+  # is merged).
   scan-issue:
-    needs: [build, scan]
+    needs: [build, scan, autofix]
     if: |
       always() && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
@@ -254,22 +250,13 @@ jobs:
       - name: Open, update or close the scan-red issue
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_RESULT: ${{ needs.build.result }}
           SCAN_RESULT: ${{ needs.scan.result }}
-          FORCE_REBUILD: ${{ inputs.force_rebuild || false }}
+          EPOCH_PR_URL: ${{ needs.autofix.outputs.epoch_pr_url }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           image="$REGISTRY/$IMAGE_NAME:latest"
-          # Lets a later rebuild see that one already commented, so a scan that stays
-          # red for days doesn't add a comment (and an email) every day.
-          marker='<!-- scan-red:rebuild-not-enough -->'
-          rebuild=false
           run_link="[run $GITHUB_RUN_ID]($RUN_URL) ($GITHUB_EVENT_NAME)"
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$FORCE_REBUILD" = true ]; then
-            rebuild=true
-            run_link="[run $GITHUB_RUN_ID]($RUN_URL) (force_rebuild)"
-          fi
           open=$(gh issue list --repo "$GITHUB_REPOSITORY" --label scan-red --state open \
             --json number --jq '.[].number' | sort -n)
 
@@ -280,8 +267,26 @@ jobs:
             done
             exit 0
           fi
+          if [ "$SCAN_RESULT" != failure ]; then
+            exit 0
+          fi
 
-          # Same selection as the gating table step and cve-autofix.yml's triage job:
+          if [ -n "$EPOCH_PR_URL" ]; then
+            pr_line="$EPOCH_PR_URL bumps \`REBUILD_EPOCH\` so its build refetches apt and pip packages. If its \`build\` and \`scan\` checks pass, merge it to republish \`latest\`."
+          else
+            pr_line=""
+          fi
+
+          if [ -n "$open" ]; then
+            # Already tracked. Say something only when this run opened a PR, which
+            # happens once per PR, so a scan that stays red for days adds no daily comment.
+            if [ -n "$pr_line" ]; then
+              gh issue comment "$(echo "$open" | head -1)" --repo "$GITHUB_REPOSITORY" --body "$pr_line"
+            fi
+            exit 0
+          fi
+
+          # Same selection as the gating table step and cve-autofix.yml:
           # fixable HIGH/CRITICAL, one row per CVE.
           findings() {
             local rows=''
@@ -311,57 +316,24 @@ jobs:
             fi
           }
 
-          if [ "$SCAN_RESULT" = failure ] && [ -z "$open" ]; then
-            gh label create scan-red --color D93F0B \
-              --description "Trivy scan of latest is failing; closes itself on the next clean scan" \
-              --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
-            if [ "$rebuild" = true ]; then
-              next="A no-cache rebuild did not clear these, so the \`autofix\` job hands them to Claude triage, which files a \`cve\` issue per new CVE."
-            else
-              next="The \`autofix\` job in that run dispatches a no-cache rebuild (\`force_rebuild\`), which clears most failures."
-            fi
-            {
-              echo "The Trivy scan of \`$image\` failed in $run_link."
-              echo
-              findings
-              echo
-              echo "$next This issue closes itself, with a comment, on the next clean scan of \`latest\`."
-            } > scan-red-body.md
-            gh issue create --repo "$GITHUB_REPOSITORY" --label scan-red \
-              --title "Trivy scan of latest is failing (since $(date -u +%Y-%m-%d))" \
-              --body-file scan-red-body.md
-            exit 0
+          gh label create scan-red --color D93F0B \
+            --description "Trivy scan of latest is failing; closes itself on the next clean scan" \
+            --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+          if [ -z "$pr_line" ]; then
+            pr_line="The \`autofix\` job in that run did not open a \`REBUILD_EPOCH\` PR: either one is already open, or no finding's fix is published yet, or the job could not run. See its log. Findings a refetch cannot clear go to Claude triage, which files a \`cve\` issue per new CVE."
           fi
-
-          # From here on, only a force_rebuild that didn't clear an open issue comments.
-          if [ "$rebuild" != true ] || [ -z "$open" ]; then
-            exit 0
-          fi
-          n=$(echo "$open" | head -1)
-          already=$(gh issue view "$n" --repo "$GITHUB_REPOSITORY" --json comments \
-            | jq --arg m "$marker" '[.comments[].body | select(contains($m))] | length')
-          if [ "$already" != 0 ]; then
-            echo "::notice::#$n already has a comment about a rebuild that didn't clear it; not adding another."
-            exit 0
-          fi
-          if [ "$SCAN_RESULT" = failure ]; then
-            {
-              echo "$marker"
-              echo "The no-cache rebuild in $run_link did not clear the scan. Still failing:"
-              echo
-              findings
-              echo
-              echo "The \`autofix\` job hands these to Claude triage, which files a \`cve\` issue per new CVE."
-            } > scan-red-body.md
-          elif [ "$BUILD_RESULT" = failure ]; then
-            {
-              echo "$marker"
-              echo "The no-cache rebuild in $run_link failed to build, so \`latest\` was not republished and is still failing. This needs a maintainer."
-            } > scan-red-body.md
-          else
-            exit 0
-          fi
-          gh issue comment "$n" --repo "$GITHUB_REPOSITORY" --body-file scan-red-body.md
+          {
+            echo "The Trivy scan of \`$image\` failed in $run_link."
+            echo
+            findings
+            echo
+            echo "$pr_line"
+            echo
+            echo "This issue closes itself, with a comment, on the next clean scan of \`latest\`."
+          } > scan-red-body.md
+          gh issue create --repo "$GITHUB_REPOSITORY" --label scan-red \
+            --title "Trivy scan of latest is failing (since $(date -u +%Y-%m-%d))" \
+            --body-file scan-red-body.md
 
   # Copy release tags and `latest` to Docker Hub, so Terra tasks can pull them through
   # mirror.gcr.io with no external IP (#44). Terra rewrites Docker Hub references to
@@ -375,8 +347,7 @@ jobs:
     needs: build
     if: |
       needs.build.result == 'success' && vars.DOCKERHUB_IMAGE != '' &&
-      ((github.event_name == 'push' && github.ref_type == 'tag') ||
-       ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'))
+      github.event_name == 'push' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     permissions:
       contents: read

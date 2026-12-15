@@ -4,7 +4,21 @@ LABEL maintainer "Daniel Park <dpark@broadinstitute.org>"
 
 WORKDIR /
 
-RUN apt-get update && apt-get upgrade -y openssl libssl-dev libssl3t64 openssl-provider-legacy libssh2-1-dev libssh2-1t64 imagemagick imagemagick-7-common imagemagick-7.q16 libmagickcore-7-arch-config libmagickcore-7-headers libmagickcore-7.q16-10 libmagickcore-7.q16-10-extra libmagickcore-7.q16-dev libmagickcore-dev libmagickwand-7-headers libmagickwand-7.q16-10 libmagickwand-7.q16-dev libmagickwand-dev curl libcurl3t64-gnutls libcurl4-openssl-dev libcurl4t64 linux-libc-dev libexpat1 libexpat1-dev libheif1 libheif-plugin-dav1d libheif-plugin-libde265 libpq5 libpq-dev && rm -rf /var/lib/apt/lists/*
+# Cache-busting rebuild stamp, as a UTC datetime.
+#
+# Docker keys a RUN layer on the command string, not on what that command fetches
+# from the network, so the apt and pip layers below would otherwise keep serving
+# whatever the archives held the day the cache was last written. Bumping this value
+# changes the cache key of the RUN below, and of every layer after it.
+#
+# Bump it (to the current UTC time) to refetch all apt and pip packages. That is the
+# fix for a CVE whose fix is published but is not reaching the image through a cached
+# layer. cve-autofix.yml opens that PR when a scan of `latest` goes red; see README.md.
+ARG REBUILD_EPOCH=2026-12-15T19:58:00Z
+
+# `apt-get upgrade` upgrades every installed package. Do not list package names after
+# it: they change nothing about what is upgraded.
+RUN echo "rebuild epoch: ${REBUILD_EPOCH}" && apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /
 
