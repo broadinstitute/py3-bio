@@ -374,16 +374,15 @@ jobs:
   deploy-to-dockerhub:
     needs: build
     if: |
-      needs.build.result == 'success' &&
-      ((github.event_name == 'push' && github.ref == 'refs/heads/dockerhub') ||
-       (github.event_name == 'push' && github.ref_type == 'tag') ||
+      needs.build.result == 'success' && vars.DOCKERHUB_IMAGE != '' &&
+      ((github.event_name == 'push' && github.ref_type == 'tag') ||
        ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: read
     env:
-      DOCKERHUB_REPO: docker.io/broadinstitute/py3-bio  # TEMP (revert before merge)
+      DOCKERHUB_REPO: docker.io/${{ vars.DOCKERHUB_IMAGE }}
     steps:
       - name: Check Docker Hub credentials
         env:
@@ -432,9 +431,7 @@ jobs:
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "$REF" = refs/heads/dockerhub ]; then
-            TAG=ci-test-dockerhub  # TEMP (revert before merge)
-          elif [ "$REF_TYPE" = tag ]; then
+          if [ "$REF_TYPE" = tag ]; then
             # Release tags only (X.Y.Z...); other git tags stay off Docker Hub.
             if [[ "$REF_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
               TAG="$REF_NAME"
@@ -465,7 +462,6 @@ jobs:
         run: |
           set -euo pipefail
           SRC="${REGISTRY}/${IMAGE_NAME}:${TAG}"
-          [ "$TAG" = ci-test-dockerhub ] && SRC="${REGISTRY}/${IMAGE_NAME}:dockerhub"  # TEMP (revert before merge)
           DEST="${DOCKERHUB_REPO}:${TAG}"
 
           echo "Copying $SRC -> $DEST"
@@ -499,7 +495,7 @@ jobs:
       # Docker Hub under a shared Google-side quota, so 429 / quota / MANIFEST_UNKNOWN
       # errors are retried with backoff. This never fails the job: it warns instead.
       - name: Warm mirror.gcr.io cache
-        if: (github.ref_type == 'tag' || github.ref == 'refs/heads/dockerhub') && steps.tag.outputs.tag != ''  # TEMP: branch part
+        if: github.ref_type == 'tag' && steps.tag.outputs.tag != ''
         continue-on-error: true
         timeout-minutes: 60
         env:
