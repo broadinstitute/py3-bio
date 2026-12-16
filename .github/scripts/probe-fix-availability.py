@@ -167,6 +167,7 @@ def main():
                     "type": result.get("Type"),
                     "target": result.get("Target"),
                     "pkg": v.get("PkgName"),
+                    "src": v.get("SrcName"),
                     "pkg_path": v.get("PkgPath"),
                     "installed": v.get("InstalledVersion"),
                     "fixed": v.get("FixedVersion"),

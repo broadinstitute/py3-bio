@@ -280,16 +280,41 @@ jobs:
           fi
 
           if [ -n "$EPOCH_PR_URL" ]; then
-            pr_line="$EPOCH_PR_URL bumps \`REBUILD_EPOCH\` so its build refetches apt and pip packages. If its \`build\` and \`scan\` checks pass, merge it to republish \`latest\`."
+            pr_line="$EPOCH_PR_URL bumps \`REBUILD_EPOCH\` so its build refetches apt and pip packages. If its \`build\` and \`scan\` checks pass, it merges itself and republishes \`latest\`. If auto-merge could not be enabled, the PR says so and needs a manual merge."
           else
             pr_line=""
           fi
 
+          # Name what is vulnerable: source packages (so `passwd` and `login.defs` read
+          # as `shadow`), then the CVE IDs, three of each at most. Same selection as
+          # the findings table below.
+          title="Trivy scan of latest is failing"
+          if [ -s trivy-results.json ]; then
+            what=$(jq -r '
+              def some: if length > 3 then (.[:3] | join(", ")) + " +\(length - 3) more" else join(", ") end;
+              [.Results[]?.Vulnerabilities[]?
+                | select((.Severity == "HIGH" or .Severity == "CRITICAL")
+                         and (.FixedVersion // "") != "")] as $v
+              | if ($v | length) == 0 then empty
+                else "\([$v[] | .SrcName // .PkgName] | unique | some) (\([$v[].VulnerabilityID] | unique | some))"
+                end
+            ' trivy-results.json || true)
+            if [ -n "$what" ]; then
+              title="Scan red: $what"
+            fi
+          fi
+
           if [ -n "$open" ]; then
+            # Keep the title true if the findings changed since the issue was opened.
+            first=$(echo "$open" | head -1)
+            if [ "$title" != "Trivy scan of latest is failing" ] && \
+               [ "$(gh issue view "$first" --repo "$GITHUB_REPOSITORY" --json title --jq .title)" != "$title" ]; then
+              gh issue edit "$first" --repo "$GITHUB_REPOSITORY" --title "$title"
+            fi
             # Already tracked. Say something only when this run opened a PR, which
             # happens once per PR, so a scan that stays red for days adds no daily comment.
             if [ -n "$pr_line" ]; then
-              gh issue comment "$(echo "$open" | head -1)" --repo "$GITHUB_REPOSITORY" --body "$pr_line"
+              gh issue comment "$first" --repo "$GITHUB_REPOSITORY" --body "$pr_line"
             fi
             exit 0
           fi
@@ -340,7 +365,7 @@ jobs:
             echo "This issue closes itself, with a comment, on the next clean scan of \`latest\`."
           } > scan-red-body.md
           gh issue create --repo "$GITHUB_REPOSITORY" --label scan-red \
-            --title "Trivy scan of latest is failing (since $(date -u +%Y-%m-%d))" \
+            --title "$title" \
             --body-file scan-red-body.md
 
   # Copy release tags and `latest` to Docker Hub, so Terra tasks can pull them through

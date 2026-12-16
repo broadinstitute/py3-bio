@@ -29,8 +29,11 @@ When a scan of `latest` fails on `main`, `docker-build.yml` hands off to `cve-au
 1. **`epoch-pr` job, no LLM.** It asks, inside the published image, whether the fixed
    version of each finding is already in the apt index or on PyPI. If any is, it opens a PR
    (labeled `cve-fix`, on a `cve-fix-*` branch) that changes only the `REBUILD_EPOCH` value
-   and lists the findings it expects to clear. **Nothing is republished until you merge
-   it.**
+   and lists the findings it expects to clear. Its title names what it fixes, e.g.
+   `Auto-fix shadow (CVE-2026-150246)`. The PR is opened with auto-merge on, so it **merges
+   itself, and republishes `latest`, once its `build` and `scan` checks pass**. Nothing is
+   republished while either check is failing. If auto-merge could not be enabled, a comment
+   on the PR says so and it waits for you.
 2. **Findings a refetch would not clear** (waiting on Debian or PyPI, capped by another
    package's requirement, or a vendored copy) go to Claude (Sonnet 5.5 on Vertex AI), which
    files one `cve`-labeled issue per new CVE.
@@ -51,8 +54,9 @@ with anything left over stays open, because a closed issue is never triaged agai
 Claude PR that closes everything an older one covers gets the older one labeled
 `superseded`. No job closes an issue or a PR; that is always yours.
 
-A red scan of `latest` also opens a `scan-red` issue listing the findings, with a link to
-the epoch PR. The next clean scan of `latest` — normally the build that runs when that PR
+A red scan of `latest` also opens a `scan-red` issue titled with the affected packages and
+CVEs (`Scan red: shadow (CVE-2026-150246)`), listing the findings, with a link to the epoch
+PR. The next clean scan of `latest` — normally the build that runs when that PR
 is merged — closes the issue with a comment.
 
 Only one epoch PR is kept in play:
@@ -77,7 +81,8 @@ Federation. Any part whose credentials are missing logs a warning and skips.
 To test without waiting for a real failure, dispatch *CVE Auto-fix* directly:
 
 - `force_epoch_pr` opens an epoch PR even when the scan is clean. To test from a feature
-  branch, dispatch with that branch as the ref and set `pr_base` to the same branch.
+  branch, dispatch with that branch as the ref and set `pr_base` to the same branch. A
+  forced PR is not set to auto-merge unless you also pass `auto_merge`.
 - `test_cve_id` runs Claude triage on one CVE; add `dry_run` to file no issue. A test run
   never reaches the fix-PR jobs.
 - `force_fix_pr` runs the fix-PR agent against the open `cve` issues even when none is
