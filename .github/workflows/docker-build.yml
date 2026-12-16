@@ -35,8 +35,16 @@ env:
 
 jobs:
   build:
-    # Don't run on branch deletion or scheduled scan events
-    if: github.event_name != 'delete' && github.event_name != 'schedule'
+    # Don't run on branch deletion or scheduled scan events.
+    #
+    # A PR from a branch of this repo already gets a build from the `push` event, and
+    # that one also publishes the branch image and feeds `scan`. The `pull_request`
+    # event would build the same commit again and push nothing, so it is skipped. A PR
+    # from a fork gets no `push` event here, so its `pull_request` build still runs.
+    if: >-
+      github.event_name != 'delete' && github.event_name != 'schedule' &&
+      !(github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     env:
       # Only a branch or tag push publishes. `latest` changes only when main does, so
