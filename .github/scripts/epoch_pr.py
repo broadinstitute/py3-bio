@@ -146,13 +146,21 @@ def table(findings):
     return "\n".join(rows)
 
 
+def _some(names, limit=3):
+    return ", ".join(names[:limit]) + (f" +{len(names) - limit} more" if len(names) > limit else "")
+
+
 def title(refetch):
-    base = "Bump REBUILD_EPOCH to refetch packages"
+    """Name what is fixed, not how: every epoch PR is the same one-line bump.
+
+    Packages go by their source package (`shadow` for `passwd` and `login.defs`), so
+    several binaries of one upstream read as one name.
+    """
     ids = sorted({f["cve"] for f in refetch})
     if not ids:
-        return base
-    shown = ", ".join(ids[:3]) + (f" +{len(ids) - 3} more" if len(ids) > 3 else "")
-    return f"{base} ({shown})"
+        return "Auto-fix: refetch apt and pip packages"
+    names = sorted({f.get("src") or f.get("pkg") or "?" for f in refetch})
+    return f"Auto-fix {_some(names)} ({_some(ids)})"
 
 
 def body(refetch, other, epoch, run_url, supersedes, probe_ok):

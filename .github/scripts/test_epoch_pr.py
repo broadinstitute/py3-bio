@@ -181,10 +181,18 @@ class Text(unittest.TestCase):
         self.assertIn("probe failed", ep.body([], [], "2026-02-03T04:05:06Z", "", [], False))
 
     def test_title(self):
-        self.assertEqual(ep.title([]), "Bump REBUILD_EPOCH to refetch packages")
+        self.assertEqual(ep.title([]), "Auto-fix: refetch apt and pip packages")
         fs = [finding(f"CVE-{i}", "a", "rebuild") for i in (3, 1, 2, 5, 4)]
-        self.assertEqual(ep.title(fs), "Bump REBUILD_EPOCH to refetch packages (CVE-1, CVE-2, CVE-3 +2 more)")
-        self.assertEqual(ep.title(fs[:1] * 2), "Bump REBUILD_EPOCH to refetch packages (CVE-3)")
+        self.assertEqual(ep.title(fs), "Auto-fix a (CVE-1, CVE-2, CVE-3 +2 more)")
+        self.assertEqual(ep.title(fs[:1] * 2), "Auto-fix a (CVE-3)")
+
+    def test_title_names_the_source_package(self):
+        fs = [dict(finding("CVE-9", "passwd", "rebuild"), src="shadow"),
+              dict(finding("CVE-9", "login.defs", "rebuild"), src="shadow"),
+              finding("CVE-8", "urllib3", "requirements-floor")]
+        self.assertEqual(ep.title(fs), "Auto-fix shadow, urllib3 (CVE-8, CVE-9)")
+        many = [finding("CVE-1", p, "rebuild") for p in "dcba"]
+        self.assertEqual(ep.title(many), "Auto-fix a, b, c +1 more (CVE-1)")
 
 
 if __name__ == "__main__":
